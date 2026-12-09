@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,10 +11,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
 	if os.Getenv("PODSBX_FAKE_MCP") == "1" {
+		if d, err := time.ParseDuration(os.Getenv("PODSBX_FAKE_DELAY")); err == nil {
+			time.Sleep(d)
+		}
 		fakeStdio()
 		os.Exit(0)
 	}
@@ -158,7 +163,69 @@ func TestGateway(t *testing.T) {
 	if n := strings.Count(string(b), "\n"); n != 3 || !strings.Contains(string(b), `"decision":"deny"`) {
 		t.Fatalf("audit (%d lines): %s", n, b)
 	}
-	for _, u := range g.ups {
-		u.close()
+	g.closeAll()
+}
+
+// A slow-starting server must not block calls to other servers.
+func TestSlowConnectDoesNotBlock(t *testing.T) {
+	t.Setenv("PODSBX_HOME", t.TempDir())
+	writeJSON("mcp.json", map[string]Server{
+		"slow": {Command: []string{os.Args[0], "-test.run=^$"}, Env: map[string]string{"PODSBX_FAKE_MCP": "1", "PODSBX_FAKE_DELAY": "2s"}},
+		"fast": {Command: []string{os.Args[0], "-test.run=^$"}, Env: map[string]string{"PODSBX_FAKE_MCP": "1"}},
+	})
+	sb := Sandbox{Name: "sb", Token: "t", MCP: []string{"slow", "fast"}}
+	g, err := newGateway()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.closeAll()
+
+	slowDone := make(chan error, 1)
+	go func() {
+		_, e := g.toolsCall(context.Background(), sb, json.RawMessage(`{"name":"slow__echo"}`))
+		if e != nil {
+			slowDone <- e
+			return
+		}
+		slowDone <- nil
+	}()
+	time.Sleep(200 * time.Millisecond) // let slow grab its connect
+
+	start := time.Now()
+	res, e := g.toolsCall(context.Background(), sb, json.RawMessage(`{"name":"fast__echo","arguments":{}}`))
+	if e != nil || !bytes.Contains(res, []byte("echo")) {
+		t.Fatalf("fast call: %s %v", res, e)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("fast call waited %v behind slow connect", d)
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow call: %v", err)
+	}
+}
+
+// Concurrent first calls to one server share a single process.
+func TestConcurrentConnectShared(t *testing.T) {
+	t.Setenv("PODSBX_HOME", t.TempDir())
+	writeJSON("mcp.json", map[string]Server{
+		"s": {Command: []string{os.Args[0], "-test.run=^$"}, Env: map[string]string{"PODSBX_FAKE_MCP": "1", "PODSBX_FAKE_DELAY": "300ms"}},
+	})
+	sb := Sandbox{Name: "sb", Token: "t", MCP: []string{"s"}}
+	g, _ := newGateway()
+	defer g.closeAll()
+	errs := make(chan *rpcError, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			_, e := g.toolsCall(context.Background(), sb, json.RawMessage(`{"name":"s__echo"}`))
+			errs <- e
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if e := <-errs; e != nil {
+			t.Fatal(e)
+		}
+	}
+	if n := len(g.ups); n != 1 {
+		t.Fatalf("want 1 upstream, got %d", n)
 	}
 }

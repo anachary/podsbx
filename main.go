@@ -9,11 +9,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -442,8 +444,18 @@ func cmdSecret(a []string) error {
 			if fi, _ := os.Stdin.Stat(); fi.Mode()&os.ModeCharDevice != 0 {
 				fmt.Fprintf(os.Stderr, "%s: ", n)
 				stty("-echo")
+				defer stty("echo")
+				sig := make(chan os.Signal, 1)
+				signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+				go func() {
+					if _, ok := <-sig; ok {
+						stty("echo")
+						fmt.Fprintln(os.Stderr)
+						os.Exit(130)
+					}
+				}()
+				defer func() { signal.Stop(sig); close(sig) }()
 				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				stty("echo")
 				fmt.Fprintln(os.Stderr)
 				val = []byte(strings.TrimRight(line, "\r\n"))
 			} else {

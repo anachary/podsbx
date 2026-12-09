@@ -35,9 +35,16 @@ func gwPort() string { _, p, _ := net.SplitHostPort(gwListen()); return p }
 
 type gateway struct {
 	mu  sync.Mutex
-	ups map[string]upstream
+	ups map[string]*upEntry
 	amu sync.Mutex
 	aud io.Writer
+}
+
+// upEntry lets one goroutine connect while others for the same key wait on ready.
+type upEntry struct {
+	ready chan struct{}
+	up    upstream
+	err   error
 }
 
 type auditEntry struct {
@@ -55,7 +62,7 @@ func newGateway() (*gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &gateway{ups: map[string]upstream{}, aud: f}, nil
+	return &gateway{ups: map[string]*upEntry{}, aud: f}, nil
 }
 
 func cmdGateway(args []string) error {
@@ -214,24 +221,57 @@ func permitted(s Server, tool string) bool {
 func (g *gateway) get(ctx context.Context, name string, s Server) (upstream, string, error) {
 	key := name + "|" + string(raw(s))
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if up, ok := g.ups[key]; ok {
-		return up, key, nil
+	e, ok := g.ups[key]
+	if !ok {
+		e = &upEntry{ready: make(chan struct{})}
+		g.ups[key] = e
 	}
-	up, err := connect(ctx, s)
-	if err != nil {
-		return nil, key, err
+	g.mu.Unlock()
+	if !ok {
+		// Shared startup: one agent disconnecting must not cancel it for the others.
+		e.up, e.err = connect(context.WithoutCancel(ctx), s)
+		if e.err != nil {
+			g.mu.Lock()
+			if g.ups[key] == e {
+				delete(g.ups, key)
+			}
+			g.mu.Unlock()
+		}
+		close(e.ready)
 	}
-	g.ups[key] = up
-	return up, key, nil
+	select {
+	case <-e.ready:
+		return e.up, key, e.err
+	case <-ctx.Done():
+		return nil, key, ctx.Err()
+	}
 }
 
 func (g *gateway) drop(key string) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if up, ok := g.ups[key]; ok {
-		up.close()
+	e, ok := g.ups[key]
+	if ok {
 		delete(g.ups, key)
+	}
+	g.mu.Unlock()
+	if ok {
+		<-e.ready
+		if e.up != nil {
+			e.up.close()
+		}
+	}
+}
+
+func (g *gateway) closeAll() {
+	g.mu.Lock()
+	es := g.ups
+	g.ups = map[string]*upEntry{}
+	g.mu.Unlock()
+	for _, e := range es {
+		<-e.ready
+		if e.up != nil {
+			e.up.close()
+		}
 	}
 }
 
