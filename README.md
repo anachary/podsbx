@@ -18,7 +18,7 @@ Linux with KVM, Podman, the `krun` runtime and Go 1.24 or later. On Fedora:
 sudo dnf install podman crun-krun golang
 ```
 
-`PODSBX_RUNTIME=crun` runs the agent in a normal container instead of a VM. That is weaker. On WSL2, such a container can open `vsock` connections to Windows past the gateway.
+`PODSBX_RUNTIME=crun` runs the agent in a normal container instead of a VM. That is weaker. On WSL2 with Podman 4.9.3 (Ubuntu 24.04), such a container could open `vsock` connections to Windows past the gateway. Podman 6.2.1 blocks this.
 
 ## Use
 
