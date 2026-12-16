@@ -28,6 +28,7 @@ type Sandbox struct {
 	Agent     string    `json:"agent"`
 	Token     string    `json:"token"`
 	MCP       []string  `json:"mcp"`
+	Allow     []string  `json:"allow,omitempty"` // host rules for this sandbox only
 	Workspace string    `json:"workspace"`
 	Created   time.Time `json:"created"`
 }
@@ -37,6 +38,9 @@ func home() string {
 	if d == "" {
 		h, _ := os.UserHomeDir()
 		d = filepath.Join(h, ".podsbx")
+	}
+	if a, err := filepath.Abs(d); err == nil {
+		d = a
 	}
 	os.MkdirAll(d, 0o700)
 	return d
@@ -102,6 +106,23 @@ func loadSandboxes() (map[string]Sandbox, error) {
 		m = map[string]Sandbox{}
 	}
 	return m, err
+}
+
+// loadAllow returns the host rules that apply to every sandbox.
+func loadAllow() ([]string, error) {
+	var l []string
+	err := readJSON("net.json", &l)
+	return l, err
+}
+
+func updateAllow(fn func([]string) []string) error {
+	return withLock(func() error {
+		l, err := loadAllow()
+		if err != nil {
+			return err
+		}
+		return writeJSON("net.json", fn(l))
+	})
 }
 
 func updateServers(fn func(map[string]Server) error) error {

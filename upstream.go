@@ -264,7 +264,7 @@ func newStdioUp(s Server) (*stdioUp, error) {
 	env := os.Environ()
 	var argv []string
 	if s.Image != "" {
-		argv = []string{podmanBin(), "run", "-i", "--rm", "--runtime", ociRuntime(), "--label", "podsbx.mcp=1"}
+		argv = append([]string{podmanBin(), "run", "-i", "--rm", "--label", "podsbx.mcp=1"}, runtimeArgs()...)
 		for k, v := range s.Env {
 			ev, err := expand(v)
 			if err != nil {

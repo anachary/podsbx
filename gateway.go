@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 	"log"
 	"net"
@@ -13,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -20,18 +20,39 @@ import (
 	"time"
 )
 
-func gwListen() string { return envOr("PODSBX_GW_LISTEN", "0.0.0.0:7777") }
-func gwHost() string   { return envOr("PODSBX_GW_HOST", "host.containers.internal") }
+// gwAddr is where an agent finds the gateway. Its relay container listens there and
+// forwards to the gateway's unix socket; the host itself opens no network port.
+const gwAddr = "127.0.0.1:7777"
 
-func gwProbe() string {
-	h, p, _ := net.SplitHostPort(gwListen())
-	if h == "" || h == "0.0.0.0" || h == "::" {
-		h = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(h, p)
+// sockDir holds only the socket, because relay containers mount it.
+func sockDir() string {
+	d := pathOf("run")
+	os.MkdirAll(d, 0o700)
+	return d
 }
 
-func gwPort() string { _, p, _ := net.SplitHostPort(gwListen()); return p }
+func sockPath() string { return filepath.Join(sockDir(), "gateway.sock") }
+
+// gwLock is held for the life of the gateway, so a socket without a lock holder is stale.
+var gwLock *os.File
+
+func listenSock() (net.Listener, error) {
+	f, err := os.OpenFile(pathOf("gateway.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("a gateway is already running")
+	}
+	gwLock = f
+	os.Remove(sockPath())
+	l, err := net.Listen("unix", sockPath())
+	if err != nil {
+		return nil, err
+	}
+	return l, os.Chmod(sockPath(), 0o600)
+}
 
 type gateway struct {
 	mu  sync.Mutex
@@ -66,27 +87,28 @@ func newGateway() (*gateway, error) {
 }
 
 func cmdGateway(args []string) error {
-	fs := flag.NewFlagSet("gateway", flag.ContinueOnError)
-	listen := fs.String("listen", gwListen(), "address")
-	if err := fs.Parse(args); err != nil {
+	if len(args) > 0 {
+		return errors.New("usage: podsbx gateway")
+	}
+	l, err := listenSock()
+	if err != nil {
 		return err
 	}
 	g, err := newGateway()
 	if err != nil {
 		return err
 	}
-	log.Printf("podsbx gateway %s listening on %s", version, *listen)
-	return http.ListenAndServe(*listen, g.routes())
+	log.Printf("podsbx gateway %s listening on %s", version, sockPath())
+	return http.Serve(l, g.routes())
 }
 
 func gatewayUp() bool {
-	c := http.Client{Timeout: 500 * time.Millisecond}
-	r, err := c.Get(gwProbe() + "/healthz")
+	c, err := net.DialTimeout("unix", sockPath(), 500*time.Millisecond)
 	if err != nil {
 		return false
 	}
-	r.Body.Close()
-	return r.StatusCode == http.StatusOK
+	c.Close()
+	return true
 }
 
 func ensureGateway() error {
@@ -120,25 +142,34 @@ func ensureGateway() error {
 
 func (g *gateway) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
-	mux.HandleFunc("/s/", g.serveMCP)
-	return mux
+	mux.HandleFunc("/s/{name}/mcp", g.serveMCP)
+	mux.HandleFunc("/s/{name}/{provider}/{path...}", g.serveModel)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodConnect:
+			g.serveConnect(w, r)
+		case r.URL.Host != "": // a client that uses us as a plain http proxy
+			http.Error(w, "podsbx: plain http is blocked, use https", http.StatusForbidden)
+		default:
+			mux.ServeHTTP(w, r)
+		}
+	})
+}
+
+// sandboxFor returns the sandbox called name if tok is its token.
+func sandboxFor(name, tok string) (Sandbox, bool) {
+	sbs, err := loadSandboxes()
+	if err != nil {
+		log.Printf("sandboxes: %v", err)
+		return Sandbox{}, false
+	}
+	sb, ok := sbs[name]
+	return sb, ok && sb.Token != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(sb.Token)) == 1
 }
 
 func (g *gateway) serveMCP(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 3 || parts[2] != "mcp" {
-		http.NotFound(w, r)
-		return
-	}
-	sbs, err := loadSandboxes()
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	sb, ok := sbs[parts[1]]
-	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(sb.Token)) != 1 {
+	sb, ok := sandboxFor(r.PathValue("name"), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -201,21 +232,12 @@ func (g *gateway) dispatch(ctx context.Context, sb Sandbox, method string, param
 	return nil, &rpcError{-32601, "method not found: " + method}
 }
 
+func matchAny(globs []string, s string) bool {
+	return slices.ContainsFunc(globs, func(p string) bool { ok, _ := path.Match(p, s); return ok })
+}
+
 func permitted(s Server, tool string) bool {
-	for _, p := range s.Deny {
-		if ok, _ := path.Match(p, tool); ok {
-			return false
-		}
-	}
-	if len(s.Allow) == 0 {
-		return true
-	}
-	for _, p := range s.Allow {
-		if ok, _ := path.Match(p, tool); ok {
-			return true
-		}
-	}
-	return false
+	return !matchAny(s.Deny, tool) && (len(s.Allow) == 0 || matchAny(s.Allow, tool))
 }
 
 func (g *gateway) get(ctx context.Context, name string, s Server) (upstream, string, error) {

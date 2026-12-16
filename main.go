@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,21 +22,30 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 const usage = `podsbx - agent sandboxes on podman microVMs
 
   podsbx build [-t image]
   podsbx run [-name N] [-image I] [-cpus 4] [-mem 4096] [-w dir] [-d]
-          [-mcp a,b | -no-mcp] [-secret NAME] <claude|codex|opencode|shell> [-- args]
+          [-mcp a,b | -no-mcp] [-allow-host H,H] [-secret NAME] <claude|codex|opencode|shell> [-- args]
   podsbx ls | attach N | start N | exec N [cmd] | stop N | rm N...
   podsbx mcp add [-url U] [-header K=V] [-image I] [-env K=V] [-allow g] [-deny g] NAME [-- cmd...]
   podsbx mcp ls | rm NAME | tools NAME
   podsbx secret set NAME | ls | rm NAME
-  podsbx gateway [-listen addr]
+  podsbx net allow HOST[:PORT]... | rm HOST[:PORT]... | ls
+  podsbx gateway
 
-  env: PODSBX_RUNTIME (krun) PODSBX_GW_LISTEN (0.0.0.0:7777) PODSBX_GW_HOST (host.containers.internal)
-       PODSBX_HOME (~/.podsbx) PODSBX_PODMAN (podman)
+  A sandbox has no network. The gateway is its only way out:
+    model API  the gateway adds the key. Store one of these on the host:
+               ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN (from: claude setup-token), OPENAI_API_KEY
+    MCP tools  -allow and -deny of 'podsbx mcp add'
+    the rest   https only, blocked until 'podsbx net allow' or -allow-host permits the host
+  Every request is logged in ~/.podsbx/audit.jsonl, blocked ones too.
+  -secret gives the raw value to the agent.
+
+  env: PODSBX_RUNTIME (krun) PODSBX_HOME (~/.podsbx) PODSBX_PODMAN (podman)
+       PODSBX_ANTHROPIC_URL PODSBX_OPENAI_URL (model API base URLs)
   values in -header/-env may use ${secret:NAME} or ${env:NAME}`
 
 func main() {
@@ -52,17 +63,24 @@ func main() {
 	case "attach":
 		err = one(a, func(n string) error { return podman("attach", n) })
 	case "start":
-		err = one(a, func(n string) error { return podman("start", "-ai", n) })
+		err = one(a, func(n string) error {
+			if err := ensureGateway(); err != nil {
+				return err
+			}
+			return podman("start", "-ai", n) // podman starts the relay first
+		})
 	case "exec":
 		err = cmdExec(a)
 	case "stop":
-		err = podman(append([]string{"stop"}, a...)...)
+		err = cmdStop(a)
 	case "rm":
 		err = cmdRm(a)
 	case "mcp":
 		err = cmdMCP(a)
 	case "secret":
 		err = cmdSecret(a)
+	case "net":
+		err = cmdNet(a)
 	case "gateway":
 		err = cmdGateway(a)
 	case "build":
@@ -150,9 +168,10 @@ func cmdRun(a []string) error {
 	ws := fs.String("w", ".", "workspace dir")
 	detach := fs.Bool("d", false, "detach")
 	noMCP := fs.Bool("no-mcp", false, "no MCP")
-	var mcps, secrets multi
+	var mcps, secrets, hosts multi
 	fs.Var(&mcps, "mcp", "MCP servers (default: all registered)")
-	fs.Var(&secrets, "secret", "podman secrets to expose as env")
+	fs.Var(&secrets, "secret", "podman secrets to expose as env; the agent can read them")
+	fs.Var(&hosts, "allow-host", "HOST or HOST:PORT this sandbox may reach, besides 'podsbx net ls'")
 	if err := fs.Parse(a); err != nil {
 		return err
 	}
@@ -164,7 +183,11 @@ func cmdRun(a []string) error {
 	if !ok {
 		return fmt.Errorf("unknown agent %q", an)
 	}
-	wsAbs, err := filepath.Abs(*ws)
+	wsAbs, err := workspace(*ws)
+	if err != nil {
+		return err
+	}
+	allow, err := parseRules(hosts)
 	if err != nil {
 		return err
 	}
@@ -192,45 +215,60 @@ func cmdRun(a []string) error {
 		sort.Strings(sel)
 	}
 
-	sb := Sandbox{Name: *name, Agent: an, Token: token(), MCP: sel, Workspace: wsAbs, Created: time.Now().UTC()}
-	url := ""
-	if len(sel) > 0 {
-		if err := ensureGateway(); err != nil {
-			return err
+	sb := Sandbox{Name: *name, Agent: an, Token: token(), MCP: sel, Allow: allow, Workspace: wsAbs, Created: time.Now().UTC()}
+	for _, n := range []string{sb.Name, relayOf(sb.Name)} {
+		if exists("container", n) { // a failed run removes these names, so they must be ours
+			return fmt.Errorf("container %q exists", n)
 		}
-		url = fmt.Sprintf("http://%s:%s/s/%s/mcp", gwHost(), gwPort(), sb.Name)
+	}
+	if rt := ociRuntime(); rt != "krun" {
+		fmt.Fprintf(os.Stderr, "podsbx: warning: %s is not a VM: the agent shares the host kernel, and on WSL2 it can reach Windows past the gateway (vsock)\n", rt)
+	}
+	if err := ensureGateway(); err != nil {
+		return err
+	}
+	l := link{base: "http://" + gwAddr + "/s/" + sb.Name, tok: sb.Token, key: map[string]string{}}
+	if len(sel) > 0 {
+		l.mcp = l.base + "/mcp"
+	}
+	for _, p := range ag.providers {
+		c, err := providers[p].cred(an)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "podsbx: %s: %v; then make a new sandbox\n", p, err)
+			continue
+		}
+		l.key[p] = c.secret
 	}
 
-	rt := ociRuntime()
-	pa := []string{"run", "-d", "-it", "--name", sb.Name, "--hostname", sb.Name,
-		"--label", "podsbx=1", "--label", "podsbx.agent=" + an, "--runtime", rt,
+	pa := append([]string{"run", "-d", "-it", "--name", sb.Name, "--hostname", sb.Name,
+		"--label", "podsbx=1", "--label", "podsbx.agent=" + an,
+		"--network", "container:" + relayOf(sb.Name), "--http-proxy=false",
 		"--userns=keep-id", "-v", wsAbs + ":/workspace:z", "-w", "/workspace",
-		"-v", "podsbx-home-" + an + ":/home/agent:U", "-e", "HOME=/home/agent"}
-	if rt == "krun" {
+		"-v", homeVolume(an, wsAbs) + ":/home/agent:U", "-e", "HOME=/home/agent"}, runtimeArgs()...)
+	if ociRuntime() == "krun" {
 		pa = append(pa, "--annotation", "krun.cpus="+strconv.Itoa(*cpus), "--annotation", "krun.ram_mib="+strconv.Itoa(*mem))
 	} else {
 		pa = append(pa, "--cpus", strconv.Itoa(*cpus), "--memory", strconv.Itoa(*mem)+"m")
 	}
-	if url != "" {
-		pa = append(pa, "-e", "PODSBX_MCP_URL="+url, "-e", "PODSBX_MCP_TOKEN="+sb.Token)
+	env := proxyEnv(sb.Name, sb.Token)
+	env["PODSBX_TOKEN"] = sb.Token
+	if l.mcp != "" {
+		env["PODSBX_MCP_URL"] = l.mcp
 	}
 	if ag.env != nil {
-		for k, v := range ag.env(url, sb.Token) {
-			pa = append(pa, "-e", k+"="+v)
-		}
+		maps.Copy(env, ag.env(l))
+	}
+	for k, v := range env {
+		pa = append(pa, "-e", k+"="+v)
 	}
 	for _, s := range secrets {
 		if !secretExists(s) {
 			return fmt.Errorf("podman secret %q not found (podsbx secret set %s)", s, s)
 		}
-	}
-	for _, s := range append(slices.Clone(ag.secrets), secrets...) {
-		if secretExists(s) && !slices.Contains(pa, s+",type=env,target="+s) {
-			pa = append(pa, "--secret", s+",type=env,target="+s)
-		}
+		pa = append(pa, "--secret", s+",type=env,target="+s)
 	}
 	pa = append(pa, *image)
-	pa = append(pa, ag.cmd(url, sb.Token)...)
+	pa = append(pa, ag.cmd(l)...)
 	pa = append(pa, rest(fs)...)
 
 	if err := updateSandboxes(func(m map[string]Sandbox) error {
@@ -242,10 +280,14 @@ func cmdRun(a []string) error {
 	}); err != nil {
 		return err
 	}
-	c := exec.Command(podmanBin(), pa...)
-	c.Stdin, c.Stderr = os.Stdin, os.Stderr
-	if err := c.Run(); err != nil {
-		updateSandboxes(func(m map[string]Sandbox) error { delete(m, sb.Name); return nil })
+	err = startRelay(sb.Name)
+	if err == nil {
+		c := exec.Command(podmanBin(), pa...)
+		c.Stdin, c.Stderr = os.Stdin, os.Stderr
+		err = c.Run()
+	}
+	if err != nil {
+		removeSandboxes([]string{sb.Name})
 		return err
 	}
 	if *detach {
@@ -286,20 +328,99 @@ func cmdExec(a []string) error {
 	return podman(append([]string{"exec", "-it", a[0]}, cmd...)...)
 }
 
+func cmdStop(a []string) error {
+	err := podman(append([]string{"stop"}, a...)...)
+	sbs, _ := loadSandboxes()
+	for _, n := range a {
+		if _, ok := sbs[n]; ok {
+			podmanOut("stop", "--ignore", relayOf(n))
+		}
+	}
+	return err
+}
+
 func cmdRm(a []string) error {
 	if len(a) == 0 {
 		return errors.New("usage: podsbx rm NAME...")
 	}
 	err := podman(append([]string{"rm", "-f"}, a...)...)
-	if e := updateSandboxes(func(m map[string]Sandbox) error {
-		for _, n := range a {
-			delete(m, n)
-		}
-		return nil
-	}); e != nil {
+	if e := removeSandboxes(a); e != nil {
 		return e
 	}
 	return err
+}
+
+// removeSandboxes deletes the containers and records of these sandboxes, so their tokens
+// stop working. Names without a record are left alone.
+func removeSandboxes(names []string) error {
+	return updateSandboxes(func(m map[string]Sandbox) error {
+		for _, n := range names {
+			if _, ok := m[n]; ok {
+				podmanOut("rm", "-f", "--ignore", n, relayOf(n)) // agent first: it depends on the relay
+				delete(m, n)
+			}
+		}
+		return nil
+	})
+}
+
+// homeVolume names the agent's home volume. Each project has its own, because an agent can
+// leave a hook in its home that runs in the next sandbox.
+func homeVolume(agent, workspace string) string {
+	return fmt.Sprintf("podsbx-home-%s-%x", agent, sha256.Sum256([]byte(workspace)))[:len("podsbx-home-")+len(agent)+1+12]
+}
+
+// workspace returns the absolute path of d. It refuses folders that hold secrets: one that
+// contains the home folder or podsbx's own state, and hidden folders of the home, such as ~/.ssh.
+func workspace(d string) (string, error) {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	p := []string{d, h, home()}
+	for i := range p {
+		if p[i], err = filepath.Abs(p[i]); err != nil {
+			return "", err
+		}
+		if p[i], err = filepath.EvalSymlinks(p[i]); err != nil {
+			return "", err
+		}
+	}
+	ws := p[0]
+	for _, secret := range p[1:] {
+		if rel, err := filepath.Rel(ws, secret); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return "", fmt.Errorf("the agent could read your secrets, because %s contains %s; use -w PROJECT", ws, secret)
+		}
+	}
+	if rel, err := filepath.Rel(p[1], ws); err == nil && rel[0] == '.' && !strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("the agent could read your secrets, because %s is in a hidden folder of your home; use -w PROJECT", ws)
+	}
+	return ws, nil
+}
+
+func cmdNet(a []string) error {
+	if len(a) == 1 && a[0] == "ls" {
+		l, err := loadAllow()
+		for _, r := range l {
+			fmt.Println(r)
+		}
+		return err
+	}
+	if len(a) < 2 || (a[0] != "allow" && a[0] != "rm") {
+		return errors.New("usage: podsbx net allow HOST[:PORT]... | rm HOST[:PORT]... | ls")
+	}
+	rules, err := parseRules(a[1:])
+	if err != nil {
+		return err
+	}
+	return updateAllow(func(l []string) []string {
+		l = slices.DeleteFunc(l, func(r string) bool { return slices.Contains(rules, r) })
+		if a[0] == "allow" {
+			l = append(l, rules...)
+		}
+		slices.Sort(l)
+		return slices.Compact(l)
+	})
 }
 
 func cmdMCP(a []string) error {
@@ -468,7 +589,11 @@ func cmdSecret(a []string) error {
 			if len(val) == 0 {
 				return errors.New("empty secret")
 			}
-			c := exec.Command(podmanBin(), "secret", "create", "--replace", n, "-")
+			args := []string{"secret", "create", n, "-"}
+			if secretExists(n) { // podman 4 refuses --replace for a new secret
+				args = []string{"secret", "create", "--replace", n, "-"}
+			}
+			c := exec.Command(podmanBin(), args...)
 			c.Stdin = strings.NewReader(string(val))
 			c.Stdout, c.Stderr = io.Discard, os.Stderr
 			return c.Run()
