@@ -1,0 +1,113 @@
+#!/bin/bash
+# Set up podsbx on Fedora. Safe to run again: it skips what is done.
+#   setup.sh system [USER]   as root: packages, a user if there is none, access to /dev/kvm
+#   setup.sh user            as that user: build podsbx and the agent image
+#   setup.sh check           changes nothing
+set -euo pipefail
+say() { echo "podsbx-setup: $*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+
+system() {
+	[ "$(id -u)" = 0 ] || die "run this part as root"
+	grep -q '^ID=fedora' /etc/os-release || die "this is not Fedora"
+	local user
+	user=$(getent passwd 1000 | cut -d: -f1 || true)
+	if [ -z "$user" ]; then # a new WSL distribution: its first start then asks for no username
+		user=$(printf %s "${1:-dev}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-' | sed 's/^[^a-z]*//' | cut -c1-30)
+		[ -n "$user" ] || user=dev
+		! id "$user" >/dev/null 2>&1 || user=dev
+		useradd -m -s /bin/bash -u 1000 -G wheel "$user"
+		say "created the user $user, without a password"
+	fi
+	say "installing packages"
+	dnf -y install podman crun-krun golang git-core
+	if [ -e /dev/kvm ] && ! runuser -u "$user" -- test -w /dev/kvm; then
+		usermod -aG kvm "$user"
+		say "added $user to the group kvm; restart the distribution or sign in again"
+	fi
+	say "system part done for the user $user"
+}
+
+user() {
+	[ "$(id -u)" != 0 ] || die "run this part as an ordinary user"
+	local src=$HOME/.local/share/podsbx/src bin=$HOME/.local/bin
+	mkdir -p "$bin" "$(dirname "$src")"
+	if [ -d "$src/.git" ]; then git -C "$src" pull -q --ff-only; else git clone -q --depth 1 https://github.com/anachary/podsbx "$src"; fi
+	(cd "$src" && go build -o "$bin/podsbx" .)
+	cat >"$bin/podsbx-start" <<-'S'
+	#!/bin/bash
+	# Ask for a key if none is stored, then start an agent:  podsbx-start PROJECT [AGENT]
+	set -euo pipefail
+	export PATH=$HOME/.local/bin:$PATH
+	dir=${1:?usage: podsbx-start PROJECT [claude|codex|opencode|shell]} agent=${2:-claude}
+	case $dir in "~/"*) dir=$HOME/${dir#"~/"} ;; esac
+	case $dir in
+	/mnt/[a-z]*)
+		dir=$(realpath -m "$dir")
+		if [[ $dir =~ ^/mnt/[a-z](/[Uu]sers(/[^/]+)?)?$ ]]; then
+			echo "$dir is a whole drive or user folder. The agent could read everything in it. Choose one project." >&2; exit 1
+		fi
+		[ -d "$dir" ] || { echo "There is no folder $dir" >&2; exit 1; }
+		echo "This project is on the Windows side, so file access is slow." ;;
+	*) mkdir -p "$dir" ;;
+	esac
+	has() { podman secret exists "$1"; }
+	need() {
+		case $agent in
+		claude) ! has ANTHROPIC_API_KEY && ! has CLAUDE_CODE_OAUTH_TOKEN ;;
+		codex) ! has OPENAI_API_KEY ;;
+		opencode) ! has ANTHROPIC_API_KEY && ! has OPENAI_API_KEY ;;
+		*) false ;;
+		esac
+	}
+	if need; then
+		echo "Paste an API key. For a Claude subscription, paste the token that 'claude setup-token' prints."
+		read -rsp "Key (paste once, it stays invisible, then press Enter): " key; echo
+		while IFS= read -rs -t 0.5 more; do key+=$more; done # a wrapped token has several lines
+		while [[ $key == sk-ant-* && ${#key} -lt 90 ]]; do # the last line still waits for Enter
+			echo "Only ${#key} characters so far. Press Enter again."
+			IFS= read -rs more && [ -n "$more" ] || break
+			key+=$more
+		done
+		key=${key//[[:space:]]/}
+		echo "Got ${#key} characters."
+		[[ $key != *sk-*sk-ant-* ]] || { echo "It was pasted twice. Start again and paste it once." >&2; exit 1; }
+		if [[ $key == sk-ant-* && ${#key} -lt 90 ]]; then
+			echo "This is too short, so a part is missing. Copy the whole key, also when it wraps onto a second line." >&2; exit 1
+		fi
+		case $key in
+		sk-ant-oat*) name=CLAUDE_CODE_OAUTH_TOKEN ;;
+		sk-ant-*) name=ANTHROPIC_API_KEY ;;
+		sk-*) name=OPENAI_API_KEY ;;
+		*) echo "This is not an Anthropic or OpenAI key. The code from the browser goes back into claude setup-token, which then prints the token. It starts with sk-ant-." >&2; exit 1 ;;
+		esac
+		printf %s "$key" | podsbx secret set "$name"
+		unset key
+		if need; then echo "$agent cannot use a $name." >&2; exit 1; fi
+	fi
+	exec podsbx run -w "$dir" "$agent"
+	S
+	chmod 755 "$bin/podsbx-start"
+	if ! podman image exists localhost/podsbx-agent:latest; then
+		say "building the agent image, this takes some minutes"
+		"$bin/podsbx" build
+	fi
+	check
+}
+
+check() {
+	local bad=0
+	ok() { if "${@:2}" >/dev/null 2>&1; then say "ok       $1"; else say "MISSING  $1"; bad=1; fi; }
+	ok "/dev/kvm" test -e /dev/kvm
+	ok "/dev/kvm is writable" test -w /dev/kvm
+	ok "podman" command -v podman
+	ok "krun" command -v krun
+	ok "podsbx" test -x "$HOME/.local/bin/podsbx"
+	ok "agent image" podman image exists localhost/podsbx-agent:latest
+	[ $bad = 0 ] && say "READY" || { say "NOT READY"; return 1; }
+}
+
+case "${1:-}" in
+system | user | check) "$@" ;;
+*) die "usage: setup.sh system [USER] | user | check" ;;
+esac
