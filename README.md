@@ -41,7 +41,10 @@ It finds your system, sets podsbx up and helps when a step fails:
 /plugin install podsbx@podsbx
 ```
 
-On Windows, Claude Code needs Git for this: `winget install --id Git.Git -e`, then open a new terminal.
+On Windows you need:
+
+- Windows 11 with WSL2 turned on. If it is not, run `wsl --install --no-distribution` in PowerShell as administrator, then restart.
+- Git, for the plugin install: `winget install --id Git.Git -e`, then open a new terminal.
 
 ## All in one container
 
