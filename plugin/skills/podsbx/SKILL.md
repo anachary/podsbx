@@ -9,7 +9,7 @@ podsbx (https://github.com/anachary/podsbx, MIT) runs a coding agent in a krun m
 
 It is a learning project with no independent security review. Tell the user this once, before the install.
 
-**Needs:** Linux with KVM, Podman, the krun runtime and Go 1.24 or later. This skill bundles no executables, only a readable setup script.
+**Needs:** Linux with KVM, Podman, the krun runtime and Go 1.24 or later. On Windows: Windows 11 with WSL2 already turned on. This skill bundles no executables, only a readable setup script.
 
 ## 1. Find the system, then read one file
 

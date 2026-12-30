@@ -2,7 +2,7 @@
 
 podsbx runs inside a Fedora distribution in WSL2, because Fedora packages krun. WSL2 passes the CPU's virtualization through, so the agent still gets its own VM. Other distributions, such as Ubuntu, stay as they are. This works the same from PowerShell, Git Bash, Ubuntu or another distribution.
 
-Needs Windows 11 on an Intel or AMD CPU. On Windows 10 and on ARM, `/dev/kvm` is often missing.
+**Needs WSL2 turned on**, and Windows 11 on an Intel or AMD CPU. On Windows 10 and on ARM, `/dev/kvm` is often missing.
 
 ## 1. Look
 
@@ -12,6 +12,14 @@ wsl.exe --list --online    # available ones
 ```
 
 In a Linux shell or Git Bash, add `| tr -d '\0'`, because `wsl.exe` prints UTF-16. In Git Bash, first run `export MSYS_NO_PATHCONV=1`. If `wsl.exe` is not found inside WSL, Windows interop is off: the user must start you from PowerShell.
+
+If WSL is not installed or not turned on, stop here. This skill does not turn it on, because that needs administrator rights and usually a restart. Tell the user to:
+
+1. Open PowerShell as administrator and run `wsl --install --no-distribution`.
+2. Restart Windows.
+3. Open you again and ask to set up podsbx.
+
+If WSL then reports that virtualization is off, they turn on VT-x or AMD-V in the PC's BIOS or UEFI.
 
 `NN` below is an installed `FedoraLinux-NN` with version 2, or else the highest number in the online list.
 
