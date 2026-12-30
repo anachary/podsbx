@@ -41,6 +41,8 @@ It finds your system, sets podsbx up and helps when a step fails:
 /plugin install podsbx@podsbx
 ```
 
+On Windows, Claude Code needs Git for this: `winget install --id Git.Git -e`, then open a new terminal.
+
 ## All in one container
 
 `box/` packs Linux, Podman, krun and podsbx into one container, so the host needs only Docker:

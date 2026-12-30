@@ -19,7 +19,7 @@ In a Linux shell or Git Bash, add `| tr -d '\0'`, because `wsl.exe` prints UTF-1
 
 Tell the user the whole plan and get one yes for all of it:
 
-> I will install FedoraLinux-NN in WSL if it is missing, create a user there without a password, install Podman, krun, Go and Git, and build podsbx. It takes some minutes and some GB. Your other distributions are not changed. podsbx is a learning project without a security review. OK?
+> I will install FedoraLinux-NN in WSL if it is missing, create a user there without a password and make it the default, install Podman, krun, Go and Git, and build podsbx. It takes some minutes and some GB. Your other distributions are not changed. podsbx is a learning project without a security review. OK?
 
 Then do step 3 to the end without more questions, unless something fails.
 
@@ -36,6 +36,8 @@ wsl.exe -d FedoraLinux-NN --cd '~' -e bash -s user < scripts/setup.sh
 
 - NAME is the user's Windows or Linux username. It is ignored if Fedora already has a user.
 - PowerShell has no `<`. Run each line that has one through cmd: `cmd /c "wsl.exe ... < scripts\setup.sh"`.
+- `--terminate` matters: only after it does Fedora start as the new user and not as root. If the last command says `run this part as an ordinary user`, terminate and repeat it.
+- If bash reports `\r` or `invalid option name`, the file has Windows line endings. Feed it through `tr -d '\r'`.
 - `--no-launch` and `-u root -e` matter: an interactive first start would stop and ask for a username.
 - The image build is long. Give the last command a timeout of at least 15 minutes, or run it in the background.
 
