@@ -27,7 +27,7 @@ const version = "0.2.0"
 const usage = `podsbx - agent sandboxes on podman microVMs
 
   podsbx build [-t image]
-  podsbx run [-name N] [-image I] [-cpus 4] [-mem 4096] [-w dir] [-d]
+  podsbx run [-name N] [-image I] [-cpus 4] [-mem 4096] [-w dir] [-d] [-keep]
           [-mcp a,b | -no-mcp] [-allow-host H,H] [-secret NAME] <claude|codex|opencode|shell> [-- args]
   podsbx ls | attach N | start N | exec N [cmd] | stop N | rm N...
   podsbx mcp add [-url U] [-header K=V] [-image I] [-env K=V] [-allow g] [-deny g] NAME [-- cmd...]
@@ -43,6 +43,8 @@ const usage = `podsbx - agent sandboxes on podman microVMs
     the rest   https only, blocked until 'podsbx net allow' or -allow-host permits the host
   Every request is logged in ~/.podsbx/audit.jsonl, blocked ones too.
   -secret gives the raw value to the agent.
+  A sandbox is removed when its agent exits. The project and the agent's home stay.
+  -keep leaves it for 'podsbx start'. -d keeps it too.
 
   env: PODSBX_RUNTIME (krun) PODSBX_HOME (~/.podsbx) PODSBX_PODMAN (podman)
        PODSBX_ANTHROPIC_URL PODSBX_OPENAI_URL (model API base URLs)
@@ -61,12 +63,13 @@ func main() {
 	case "ls", "ps":
 		err = cmdLs()
 	case "attach":
-		err = one(a, func(n string) error { return podman("attach", n) })
+		err = one(a, func(n string) error { defer finish(n); return podman("attach", n) })
 	case "start":
 		err = one(a, func(n string) error {
 			if err := ensureGateway(); err != nil {
 				return err
 			}
+			defer finish(n)
 			return podman("start", "-ai", n) // podman starts the relay first
 		})
 	case "exec":
@@ -167,6 +170,7 @@ func cmdRun(a []string) error {
 	mem := fs.Int("mem", 4096, "memory MiB")
 	ws := fs.String("w", ".", "workspace dir")
 	detach := fs.Bool("d", false, "detach")
+	keep := fs.Bool("keep", false, "keep the sandbox when the agent exits")
 	noMCP := fs.Bool("no-mcp", false, "no MCP")
 	var mcps, secrets, hosts multi
 	fs.Var(&mcps, "mcp", "MCP servers (default: all registered)")
@@ -215,12 +219,13 @@ func cmdRun(a []string) error {
 		sort.Strings(sel)
 	}
 
-	sb := Sandbox{Name: *name, Agent: an, Token: token(), MCP: sel, Allow: allow, Workspace: wsAbs, Created: time.Now().UTC()}
+	sb := Sandbox{Name: *name, Agent: an, Token: token(), MCP: sel, Allow: allow, Workspace: wsAbs, Created: time.Now().UTC(), Keep: *keep || *detach}
 	for _, n := range []string{sb.Name, relayOf(sb.Name)} {
 		if exists("container", n) { // a failed run removes these names, so they must be ours
 			return fmt.Errorf("container %q exists", n)
 		}
 	}
+	prune()
 	if rt := ociRuntime(); rt != "krun" {
 		fmt.Fprintf(os.Stderr, "podsbx: warning: %s is not a VM: the agent shares the host kernel, and on WSL2 it can reach Windows past the gateway (vsock)\n", rt)
 	}
@@ -295,7 +300,46 @@ func cmdRun(a []string) error {
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "podsbx: %s (detach: ctrl-p ctrl-q, reattach: podsbx attach %s)\n", sb.Name, sb.Name)
+	defer finish(sb.Name)
 	return podman("attach", sb.Name)
+}
+
+// finish cleans up after an agent exits. If the user only detached, the agent still runs.
+func finish(name string) {
+	sbs, err := loadSandboxes()
+	sb, ok := sbs[name]
+	if err != nil || !ok || !exited(name) {
+		return
+	}
+	if sb.Keep {
+		podmanOut("stop", "--ignore", relayOf(name))
+		return
+	}
+	removeSandboxes([]string{name})
+}
+
+func exited(name string) bool {
+	st, err := podmanOut("container", "inspect", "--format", "{{.State.Status}}", name)
+	return err == nil && slices.Contains([]string{"exited", "stopped", "dead"}, strings.TrimSpace(st))
+}
+
+// prune removes what finish could not, for example after a closed window or a shutdown.
+// It leaves alone what runs, and what another podsbx may be starting right now.
+func prune() {
+	sbs, err := loadSandboxes()
+	if err != nil {
+		return
+	}
+	var old []string
+	for n, sb := range sbs {
+		gone := time.Since(sb.Created) > 10*time.Minute && !exists("container", n)
+		if !sb.Keep && (gone || exited(n)) {
+			old = append(old, n)
+		}
+	}
+	if len(old) > 0 && removeSandboxes(old) == nil {
+		fmt.Fprintf(os.Stderr, "podsbx: removed %d finished sandbox(es)\n", len(old))
+	}
 }
 
 func cmdLs() error {
@@ -356,7 +400,9 @@ func removeSandboxes(names []string) error {
 	return updateSandboxes(func(m map[string]Sandbox) error {
 		for _, n := range names {
 			if _, ok := m[n]; ok {
-				podmanOut("rm", "-f", "--ignore", n, relayOf(n)) // agent first: it depends on the relay
+				// Two calls: podman removes in parallel, and refuses the relay while the agent depends on it.
+				podmanOut("rm", "-f", "--ignore", n)
+				podmanOut("rm", "-f", "--ignore", "-t", "0", relayOf(n))
 				delete(m, n)
 			}
 		}
