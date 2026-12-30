@@ -72,32 +72,38 @@ user() {
 		*) false ;;
 		esac
 	}
-	if need; then
+	# Keep the window open after an error, or nobody can read it.
+	trap 'c=$?; [ $c = 0 ] || { echo; echo "podsbx stopped with an error. If it was a 401, run: podsbx secret rm ${name:-CLAUDE_CODE_OAUTH_TOKEN}  and start again."; read -rp "Press Enter to close. " || true; }' EXIT
+	no() { echo "Not saved: $*"; echo; }
+	while need; do
 		echo "Paste an API key. For a Claude subscription, paste the token that 'claude setup-token' prints."
-		read -rsp "Key (paste once, it stays invisible, then press Enter): " key; echo
+		IFS= read -rsp "Key (paste once, it stays invisible, then press Enter): " key || exit 1
+		echo
 		while IFS= read -rs -t 0.5 more; do key+=$more; done # a wrapped token has several lines
-		while [[ $key == sk-ant-* && ${#key} -lt 90 ]]; do # the last line still waits for Enter
-			echo "Only ${#key} characters so far. Press Enter again."
+		while [[ $key == sk-ant-* && ${#key} -lt 100 ]]; do # the last line still waits for Enter
+			echo "Only ${#key} characters so far, a whole key has about 108. Press Enter again."
 			IFS= read -rs more && [ -n "$more" ] || break
 			key+=$more
 		done
 		key=${key//[[:space:]]/}
 		echo "Got ${#key} characters."
-		[[ $key != *sk-*sk-ant-* ]] || { echo "It was pasted twice. Start again and paste it once." >&2; exit 1; }
-		if [[ $key == sk-ant-* && ${#key} -lt 90 ]]; then
-			echo "This is too short, so a part is missing. Copy the whole key, also when it wraps onto a second line." >&2; exit 1
+		if [[ $key == *sk-*sk-ant-* ]]; then no "it was pasted twice. Paste it once."; continue; fi
+		if [[ $key == sk-ant-* && ${#key} -lt 100 ]]; then
+			no "the end is missing. Make the other window wider and copy the whole key, also when it wraps onto a second line."; continue
 		fi
 		case $key in
 		sk-ant-oat*) name=CLAUDE_CODE_OAUTH_TOKEN ;;
 		sk-ant-*) name=ANTHROPIC_API_KEY ;;
 		sk-*) name=OPENAI_API_KEY ;;
-		*) echo "This is not an Anthropic or OpenAI key. The code from the browser goes back into claude setup-token, which then prints the token. It starts with sk-ant-." >&2; exit 1 ;;
+		*) no "this is not an Anthropic or OpenAI key. The code from the browser goes back into claude setup-token, which then prints the token. It starts with sk-ant-."; continue ;;
+		esac
+		case $agent:$name in
+		claude:OPENAI* | codex:ANTHROPIC* | codex:CLAUDE* | opencode:CLAUDE*) no "$agent cannot use a $name."; continue ;;
 		esac
 		printf %s "$key" | podsbx secret set "$name"
 		unset key
-		if need; then echo "$agent cannot use a $name." >&2; exit 1; fi
-	fi
-	exec podsbx run -w "$dir" "$agent"
+	done
+	podsbx run -w "$dir" "$agent"
 	S
 	chmod 755 "$bin/podsbx-start"
 	if ! podman image exists localhost/podsbx-agent:latest; then
