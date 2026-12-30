@@ -7,6 +7,17 @@ set -euo pipefail
 say() { echo "podsbx-setup: $*"; }
 die() { say "ERROR: $*" >&2; exit 1; }
 
+# A new WSL distribution starts as root, because the username prompt was skipped.
+default_user() { # FILE USER
+	if grep -qiE '^[[:space:]]*default[[:space:]]*=' "$1" 2>/dev/null; then return; fi
+	if grep -q '^\[user\]' "$1" 2>/dev/null; then
+		sed -i "/^\[user\]/a default=$2" "$1"
+	else
+		printf '\n[user]\ndefault=%s\n' "$2" >>"$1"
+	fi
+	say "WSL now starts this distribution as $2, after a restart of it"
+}
+
 system() {
 	[ "$(id -u)" = 0 ] || die "run this part as root"
 	grep -q '^ID=fedora' /etc/os-release || die "this is not Fedora"
@@ -19,6 +30,7 @@ system() {
 		useradd -m -s /bin/bash -u 1000 -G wheel "$user"
 		say "created the user $user, without a password"
 	fi
+	if grep -qi microsoft /proc/version; then default_user /etc/wsl.conf "$user"; fi
 	say "installing packages"
 	dnf -y install podman crun-krun golang git-core
 	if [ -e /dev/kvm ] && ! runuser -u "$user" -- test -w /dev/kvm; then
