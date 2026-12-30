@@ -1,6 +1,6 @@
 {
   "name": "podsbx",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Set up, run and troubleshoot podsbx on Linux, Windows (WSL2) and macOS.",
   "author": { "name": "Akash Acharya" },
   "repository": "https://github.com/anachary/podsbx",
