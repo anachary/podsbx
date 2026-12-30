@@ -1,0 +1,12 @@
+{
+  "name": "podsbx",
+  "owner": { "name": "Akash Acharya" },
+  "description": "Run coding agents in Podman microVMs with no network and no real API keys.",
+  "plugins": [
+    {
+      "name": "podsbx",
+      "source": "./plugin",
+      "description": "Set up, run and troubleshoot podsbx on Linux, Windows (WSL2) and macOS."
+    }
+  ]
+}

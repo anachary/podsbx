@@ -1,0 +1,15 @@
+# podsbx in one container: Linux, Podman, krun and podsbx. The host needs only Docker (or Podman).
+# KVM is part of the host's kernel. It cannot be installed here, only passed in as /dev/kvm.
+#   docker build -f box/Containerfile -t podsbx-box .
+FROM registry.fedoraproject.org/fedora:latest AS build
+RUN dnf -y install golang
+COPY . /src
+RUN cd /src && CGO_ENABLED=0 go build -o /podsbx .
+
+FROM registry.fedoraproject.org/fedora:latest
+RUN dnf -y install podman crun crun-krun fuse-overlayfs shadow-utils util-linux && dnf clean all
+COPY --from=build /podsbx /usr/local/bin/podsbx
+COPY box/containers.conf /etc/containers/containers.conf
+COPY --chmod=0755 box/entry.sh /usr/local/bin/podsbx-entry
+ENTRYPOINT ["podsbx-entry"]
+CMD ["claude"]

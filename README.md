@@ -32,6 +32,26 @@ go build
 
 Store the key before you create the sandbox. Run `./podsbx help` for all commands. Every model call, tool call and connection attempt is logged in `~/.podsbx/audit.jsonl`.
 
+## Skill for Claude Code
+
+It finds your system, sets podsbx up and helps when a step fails:
+
+```
+/plugin marketplace add anachary/podsbx
+/plugin install podsbx@podsbx
+```
+
+## All in one container
+
+`box/` packs Linux, Podman, krun and podsbx into one container, so the host needs only Docker:
+
+```bash
+docker build -f box/Containerfile -t podsbx-box .
+cd ~/my-project && ~/podsbx/box/start.sh claude      # box/start.ps1 in PowerShell
+```
+
+The agent gets its own VM only if Docker's host has `/dev/kvm`. A container cannot install KVM. Without it, as on macOS, the box stops unless you set `PODSBX_RUNTIME=crun`, which is weaker.
+
 ## Known limits
 
 - The agent can send data to every host that you allow, and to the model API.

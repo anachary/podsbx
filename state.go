@@ -31,6 +31,7 @@ type Sandbox struct {
 	Allow     []string  `json:"allow,omitempty"` // host rules for this sandbox only
 	Workspace string    `json:"workspace"`
 	Created   time.Time `json:"created"`
+	Keep      bool      `json:"keep,omitempty"` // do not remove it when its agent exits
 }
 
 func home() string {
